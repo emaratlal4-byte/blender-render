@@ -1,0 +1,99 @@
+name: blender-render
+
+on:
+  workflow_dispatch:
+    inputs:
+      blend_url:
+        description: "Optional URL to a .blend to render. Empty = built-in hair smoke scene."
+        required: false
+        default: ""
+      samples:
+        description: "Cycles samples"
+        required: false
+        default: "64"
+      resolution:
+        description: "WxH"
+        required: false
+        default: "1080x1920"
+      frame:
+        description: "Frame number"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner specs
+        run: |
+          echo "### Runner" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "- nproc: $(nproc)"
+            echo "- cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+            echo "- mem: $(free -m | awk '/^Mem:/ {print $2" MB total, "$7" MB available"}')"
+            echo "- disk: $(df -h / | awk 'NR==2 {print $4" free"}')"
+            echo "- os: $(lsb_release -ds 2>/dev/null || cat /etc/os-release | grep PRETTY_NAME)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Blender 4.2 LTS
+        run: |
+          set -euo pipefail
+          BLENDER_VERSION=4.2.9
+          url="https://download.blender.org/release/Blender4.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          curl -fsSL --retry 3 -o /tmp/blender.tar.xz "$url"
+          sudo mkdir -p /opt/blender
+          sudo tar -xf /tmp/blender.tar.xz -C /opt/blender --strip-components=1
+          /opt/blender/blender --version | head -3 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch .blend (optional)
+        if: inputs.blend_url != ''
+        run: curl -fsSL --retry 3 -o scene.blend "${{ inputs.blend_url }}"
+
+      - name: Render
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -f scene.blend ]; then
+            /usr/bin/time -v /opt/blender/blender -b scene.blend \
+              -o "//out/frame_####" -F PNG -f "${{ inputs.frame }}" 2>&1 | tee render.log
+          else
+            /usr/bin/time -v /opt/blender/blender -b --factory-startup \
+              --python build_scene.py -- \
+              --samples "${{ inputs.samples }}" \
+              --res "${{ inputs.resolution }}" \
+              --frame "${{ inputs.frame }}" \
+              --outdir out 2>&1 | tee render.log
+          fi
+          echo "### Render" >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'SMOKE_RESULT|MACHINE' render.log >> "$GITHUB_STEP_SUMMARY" || true
+          grep -E 'Maximum resident set size|Elapsed \(wall clock\)|Time:' render.log >> "$GITHUB_STEP_SUMMARY" || true
+          ls -lh out | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload frame
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame
+          path: |
+            out/*.png
+            render.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Commit frame back to the repo
+        if: success()
+        run: |
+          set -euo pipefail
+          git config user.name "blender-render-bot"
+          git config user.email "actions@users.noreply.github.com"
+          mkdir -p renders
+          cp out/*.png renders/ || true
+          git add renders build_scene.py .github/workflows/render.yml || true
+          git commit -m "render: frame ${{ inputs.frame }} (${GITHUB_RUN_ID})" || echo "nothing to commit"
+          git push || echo "push skipped"
